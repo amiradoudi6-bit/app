@@ -1,0 +1,14 @@
+name: Build APK
+on: workflow_dispatch
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: flet-dev/flet-build-action@v1
+        with:
+          target: apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apk
+          path: build/apk

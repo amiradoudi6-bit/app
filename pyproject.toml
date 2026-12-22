@@ -4,5 +4,8 @@ version = "1.0.0"
 requires-python = ">=3.10"
 dependencies = ["flet==0.86.5", "requests"]
 
+[dependency-groups]
+dev = ["flet-cli==0.86.5"]
+
 [tool.flet.app]
 path = "src"

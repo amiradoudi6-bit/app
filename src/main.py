@@ -1,5 +1,6 @@
 import ipaddress
 import socket
+from concurrent.futures import ThreadPoolExecutor
 
 import flet as ft
 import requests
@@ -67,6 +68,42 @@ def analyze(text, key):
     return results or ["لا توجد منافذ مفهرسة."]
 
 
+def open_ports(host):
+    found = []
+    for port in PORTS:
+        try:
+            with socket.create_connection((host, port), timeout=0.4):
+                found.append(port)
+        except OSError:
+            pass
+    return host, found
+
+
+def scan_network():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))  # لا يرسل أي بيانات
+            mine = s.getsockname()[0]
+    except OSError:
+        return ["تعذر معرفة عنوانك، اتصل بشبكة Wi-Fi."]
+
+    # شبكات المنازل فقط، حتى لا نفحص شبكة مشغل الهاتف
+    if ipaddress.ip_address(mine) not in ipaddress.ip_network("192.168.0.0/16"):
+        return ["اتصل بشبكة Wi-Fi المنزلية وأوقف VPN."]
+
+    net = ipaddress.ip_network(f"{mine}/24", strict=False)
+    with ThreadPoolExecutor(max_workers=50) as pool:
+        scanned = list(pool.map(open_ports, map(str, net.hosts())))
+
+    results = []
+    for host, ports in scanned:
+        if ports:
+            name = host + (" (هاتفك)" if host == mine else "")
+            details = "\n".join(f"{p}: {explain(p)}" for p in ports)
+            results.append(f"{name}\n{details}")
+    return results or ["لم يظهر أي جهاز بمنافذ مفتوحة."]
+
+
 def main(page: ft.Page):
     page.title = "محلل المنافذ"
     page.rtl = True
@@ -77,25 +114,29 @@ def main(page: ft.Page):
                        can_reveal_password=True)
     out = ft.Column()
 
-    def work():
+    def work(whole_network):
         try:
-            lines = analyze(ip.value or "", (key.value or "").strip())
+            if whole_network:
+                lines = scan_network()
+            else:
+                lines = analyze(ip.value or "", (key.value or "").strip())
             out.controls = [
                 ft.Card(content=ft.Container(padding=12, content=ft.Text(t)))
                 for t in lines
             ]
         finally:
-            button.disabled = False
+            button.disabled = network_button.disabled = False
             page.update()
 
-    def start(e):
-        button.disabled = True
+    def start(whole_network):
+        button.disabled = network_button.disabled = True
         out.controls = [ft.ProgressRing()]
         page.update()
-        page.run_thread(work)
+        page.run_thread(work, whole_network)
 
-    button = ft.Button("تحليل", on_click=start)
-    page.add(ft.SafeArea(content=ft.Column([ip, key, button, out])))
+    button = ft.Button("تحليل", on_click=lambda e: start(False))
+    network_button = ft.Button("فحص شبكتي", on_click=lambda e: start(True))
+    page.add(ft.SafeArea(content=ft.Column([ip, key, button, network_button, out])))
 
 
 ft.run(main)

@@ -1,0 +1,8 @@
+[project]
+name = "port-analyzer"
+version = "1.0.0"
+requires-python = ">=3.10"
+dependencies = ["flet==0.86.5", "requests"]
+
+[tool.flet.app]
+path = "src"

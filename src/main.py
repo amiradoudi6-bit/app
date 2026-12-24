@@ -1,3 +1,5 @@
+"""Network Guard: a read-only scanner for devices you own or may test."""
+
 import datetime
 import ftplib
 import ipaddress
@@ -7,44 +9,96 @@ import re
 import socket
 import ssl
 import struct
+import threading
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import flet as ft
 import requests
 
-# المنفذ: (الاسم، الخطورة، الإصلاح)
+try:
+    from adb_shell.adb_device import AdbDeviceTcp
+    from adb_shell.auth.sign_pythonrsa import PythonRSASigner
+    from adb_shell.auth.keygen import keygen
+
+    HAS_ADB = True
+except ImportError:
+    HAS_ADB = False
+
+# port: (name, severity, fix). These ports are checked by the quick scan.
 PORTS = {
-    21: ("FTP", "عالية", "عطّله واستعمل SFTP."),
-    22: ("SSH", "متوسطة", "استعمل المفاتيح وعطّل دخول root."),
-    23: ("Telnet", "عالية", "أغلقه فوراً."),
-    53: ("DNS", "منخفضة", "لا تفتحه للإنترنت."),
-    80: ("HTTP", "متوسطة", "استعمل HTTPS."),
-    443: ("HTTPS", "منخفضة", "حدّث الجهاز وشهاداته."),
-    445: ("SMB", "عالية", "لا تكشفه للإنترنت وعطّل SMBv1."),
-    554: ("RTSP", "متوسطة", "ضع كلمة مرور قوية للكاميرا."),
-    3306: ("MySQL", "عالية", "احصره على localhost."),
-    3389: ("RDP", "عالية", "ضعه خلف VPN."),
-    8080: ("HTTP-Alt", "متوسطة", "فعّل مصادقة قوية."),
-    9100: ("Printer", "متوسطة", "قيّد الوصول للطابعة."),
-    139: ("NetBIOS", "متوسطة", "عطّل مشاركة الملفات إن لم تحتجها."),
-    515: ("LPD", "متوسطة", "قيّد الوصول للطابعة."),
-    631: ("IPP", "منخفضة", "حدّث برنامج الطابعة."),
-    1883: ("MQTT", "عالية", "فعّل كلمة مرور للأجهزة الذكية."),
-    5000: ("UPnP/Web", "متوسطة", "تأكد من وجود مصادقة."),
-    5555: ("ADB", "عالية", "عطّل التصحيح اللاسلكي فوراً."),
-    5900: ("VNC", "عالية", "ضع كلمة مرور قوية أو أغلقه."),
-    8009: ("Cast", "منخفضة", "أبق الجهاز محدّثاً."),
-    8443: ("HTTPS-Alt", "منخفضة", "فعّل مصادقة قوية."),
-    62078: ("iPhone-sync", "منخفضة", "أبق iOS محدّثاً."),
+    21: ("FTP", "High", "Disable it and use SFTP."),
+    22: ("SSH", "Medium", "Use keys and disable root login."),
+    23: ("Telnet", "High", "Close it now."),
+    53: ("DNS", "Low", "Do not expose it to the internet."),
+    80: ("HTTP", "Medium", "Use HTTPS."),
+    139: ("NetBIOS", "Medium", "Disable file sharing if you do not need it."),
+    443: ("HTTPS", "Low", "Keep the device and its certificates updated."),
+    445: ("SMB", "High", "Never expose it to the internet; disable SMBv1."),
+    515: ("LPD", "Medium", "Restrict access to the printer."),
+    554: ("RTSP", "Medium", "Set a strong camera password."),
+    631: ("IPP", "Low", "Update the printer firmware."),
+    1883: ("MQTT", "High", "Require a password for smart devices."),
+    3306: ("MySQL", "High", "Bind it to localhost."),
+    3389: ("RDP", "High", "Put it behind a VPN."),
+    5000: ("UPnP/Web", "Medium", "Make sure it requires authentication."),
+    5555: ("ADB", "High", "Turn off wireless debugging now."),
+    5900: ("VNC", "High", "Set a strong password or close it."),
+    8009: ("Cast", "Low", "Keep the device updated."),
+    8080: ("HTTP-Alt", "Medium", "Enable strong authentication."),
+    8443: ("HTTPS-Alt", "Low", "Enable strong authentication."),
+    9100: ("Printer", "Medium", "Restrict access to the printer."),
+    62078: ("iPhone-sync", "Low", "Keep iOS updated."),
 }
+# Extra names used by the deep scan.
+EXTRA_PORTS = {
+    25: ("SMTP", "Medium", "Do not allow open relaying."),
+    110: ("POP3", "Medium", "Use the encrypted version."),
+    111: ("RPCbind", "Medium", "Block it if NFS is not used."),
+    135: ("MS-RPC", "Medium", "Block it with the firewall."),
+    143: ("IMAP", "Medium", "Use the encrypted version."),
+    465: ("SMTPS", "Low", "Keep it updated."),
+    548: ("AFP", "Medium", "Restrict file sharing."),
+    636: ("LDAPS", "Low", "Restrict access."),
+    993: ("IMAPS", "Low", "Keep it updated."),
+    995: ("POP3S", "Low", "Keep it updated."),
+    1433: ("MSSQL", "High", "Restrict database access."),
+    1723: ("PPTP", "High", "Replace PPTP with a modern VPN."),
+    2049: ("NFS", "High", "Limit which hosts may mount shares."),
+    5432: ("PostgreSQL", "High", "Bind it to localhost."),
+    6379: ("Redis", "High", "Require a password and bind to localhost."),
+    27017: ("MongoDB", "High", "Enable authentication."),
+}
+ALL_PORTS = {**EXTRA_PORTS, **PORTS}
+DEEP_PORTS = sorted(set(range(1, 1025)) | set(ALL_PORTS))
+HTTP_PORTS = (80, 443, 5000, 8080, 8443)
+TLS_PORTS = (443, 465, 636, 993, 995, 8443)
+
 LEVELS = {
-    "عالية": ft.Colors.RED,
-    "متوسطة": ft.Colors.ORANGE,
-    "منخفضة": ft.Colors.GREEN,
+    "High": ft.Colors.RED,
+    "Medium": ft.Colors.ORANGE,
+    "Low": ft.Colors.GREEN,
 }
+PORT_COST = {"High": 20, "Medium": 7, "Low": 1}
+ISSUE_COST = {"High": 10, "Medium": 5, "Low": 1}
+
+# Old Android dialog style
+BLACK = "#000000"
+TITLE_BAR = "#333333"
+PANEL = "#404040"
+BORDER = "#E6E6E6"
+ORANGE = "#F7B500"
+TRACK = "#808080"
+MUTED = "#BBBBBB"
+
 STORE = os.path.join(os.getenv("FLET_APP_STORAGE_DATA", "."), "known.json")
-CVE_CACHE_TTL = 7 * 24 * 3600  # 7 أيام بالكاش
+ADB_KEY = os.path.join(os.getenv("FLET_APP_STORAGE_DATA", "."), "adbkey")
+ADB_TIMEOUT = 10
+CVE_CACHE_TTL = 7 * 24 * 3600  # 7 days
+CVE_LOOKUPS_PER_SCAN = 5  # NVD limits requests made without an API key
+HISTORY_LIMIT = 10
+STORE_LOCK = threading.Lock()
 
 
 def load_store():
@@ -56,120 +110,339 @@ def load_store():
         return {}
 
 
-def save_store(data):
-    try:
-        with open(STORE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-    except OSError:
-        pass
+def update_store(change):
+    """Load, modify and save in one step so threads do not overwrite each other."""
+    with STORE_LOCK:
+        data = load_store()
+        result = change(data)
+        try:
+            with open(STORE, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        except OSError:
+            pass
+        return result
 
 
-def grab_banner(host, port):
-    """يعيد (الحالة، تعريف الخدمة). الحالة: open أو closed أو none"""
+def issue(level, text, fix):
+    return {"level": level, "text": text, "fix": fix}
+
+
+def clean_banner(port, text):
+    if text.startswith("HTTP/") or port in HTTP_PORTS:
+        m = re.search(r"(?im)^server:\s*(.+)$", text)
+        text = m.group(1) if m else ""
+    text = re.sub(r"^SSH-[\d.]+-", "", text.strip())
+    text = "".join(c for c in text.split("\n")[0] if c.isprintable())
+    return text.strip()[:60]
+
+
+def tls_context():
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # identification only, no secrets are sent
+    return ctx
+
+
+def grab_banner(host, port, deep=False):
+    """Return (state, banner). State is open, closed or none."""
     try:
-        s = socket.create_connection((host, port), timeout=0.4)
+        s = socket.create_connection((host, port), timeout=0.6 if deep else 0.4)
     except ConnectionRefusedError:
         return "closed", ""
     except OSError:
         return "none", ""
     text = ""
+    request = b"HEAD / HTTP/1.0\r\nHost: " + host.encode() + b"\r\n\r\n"
     try:
         s.settimeout(1.2)
-        if port in (443, 8443):
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE  # للتعرف فقط، لا نرسل أي سر
-            s = ctx.wrap_socket(s, server_hostname=host)
-        if port in (80, 443, 8080, 8443):
-            s.sendall(b"HEAD / HTTP/1.0\r\nHost: " + host.encode() + b"\r\n\r\n")
-        if port in (21, 22, 80, 443, 8080, 8443):
-            text = s.recv(512).decode(errors="ignore")
+        if port in TLS_PORTS:
+            s = tls_context().wrap_socket(s, server_hostname=host)
+        if port in HTTP_PORTS:
+            s.sendall(request)
+        if deep or port in HTTP_PORTS or port in (21, 22):
+            try:
+                text = s.recv(512).decode(errors="ignore")
+            except socket.timeout:
+                if deep and port not in HTTP_PORTS:  # silent service: try HTTP
+                    s.sendall(request)
+                    text = s.recv(512).decode(errors="ignore")
     except OSError:
         pass
     finally:
         s.close()
-    if port in (80, 443, 8080, 8443):
-        m = re.search(r"(?im)^server:\s*(.+)$", text)
-        text = m.group(1) if m else ""
-    text = re.sub(r"^SSH-[\d.]+-", "", text.strip())
-    return "open", text.split("\n")[0][:60]
+    return "open", clean_banner(port, text)
 
 
-def check_tls(host, port=443):
-    """فحص آمن لقراءة إعدادات TLS وشهادة الخادم دون أي استغلال"""
+def accepts_old_tls(host, port, version):
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            ctx = tls_context()
+            ctx.set_ciphers("DEFAULT:@SECLEVEL=0")  # allow legacy handshakes
+            ctx.minimum_version = version
+            ctx.maximum_version = version
+        with socket.create_connection((host, port), timeout=1.5) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host):
+                return True
+    except (OSError, ValueError):
+        return False
+
+
+def check_tls(host, port):
+    """Read TLS settings and the certificate. Nothing is exploited."""
     issues = []
+    old = [
+        name
+        for name, version in (
+            ("TLS 1.0", ssl.TLSVersion.TLSv1),
+            ("TLS 1.1", ssl.TLSVersion.TLSv1_1),
+        )
+        if accepts_old_tls(host, port, version)
+    ]
+    if old:
+        issues.append(
+            issue(
+                "Medium",
+                f"Port {port}: accepts outdated {' and '.join(old)}.",
+                "Allow only TLS 1.2 or newer.",
+            )
+        )
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
     try:
         with socket.create_connection((host, port), timeout=1.5) as sock:
             with ctx.wrap_socket(sock, server_hostname=host) as tls_sock:
-                version = tls_sock.version() or ""
-                if version in ("TLSv1", "TLSv1.1", "SSLv2", "SSLv3"):
-                    issues.append(f"المنفذ {port}: يستخدم إصدار TLS قديم ({version}).")
-                cert = tls_sock.getpeercert(binary_form=True)
-                if cert:
-                    # قراءة سريعة لتاريخ الانتهاء عبر مكتبة قياسية إن أمكن أو تنبيه عام
-                    _ = cert
-    except OSError:
-        pass
-
-    # محاولة ثانية للتحقق من صلاحية الشهادة فعلياً إذا كانت عامة أو موقعة
-    vctx = ssl.create_default_context()
-    vctx.check_hostname = False
-    try:
-        with socket.create_connection((host, port), timeout=1.5) as sock:
-            with vctx.wrap_socket(sock, server_hostname=host) as vsock:
-                cert = vsock.getpeercert()
-                not_after = cert.get("notAfter") if cert else None
-                if not_after:
-                    try:
-                        exp = datetime.datetime.strptime(
-                            not_after, "%b %d %H:%M:%S %Y %Z"
-                        ).replace(tzinfo=datetime.timezone.utc)
-                        now = datetime.datetime.now(datetime.timezone.utc)
-                        if exp < now:
-                            issues.append(f"المنفذ {port}: شهادة TLS منتهية الصلاحية.")
-                        elif (exp - now).days <= 14:
-                            issues.append(
-                                f"المنفذ {port}: شهادة TLS ستنتهي خلال {(exp - now).days} أيام."
-                            )
-                    except ValueError:
-                        pass
-    except ssl.SSLCertVerificationError:
-        issues.append(f"المنفذ {port}: شهادة TLS غير موثوقة أو ذاتية التوقيع.")
-    except OSError:
+                cert = tls_sock.getpeercert() or {}
+        if cert.get("notAfter"):
+            days = int((ssl.cert_time_to_seconds(cert["notAfter"]) - time.time()) // 86400)
+            if days <= 14:
+                issues.append(
+                    issue(
+                        "Medium",
+                        f"Port {port}: certificate expires in {days} days.",
+                        "Renew the certificate.",
+                    )
+                )
+    except ssl.SSLCertVerificationError as err:
+        if "expired" in (err.verify_message or ""):
+            issues.append(
+                issue("Medium", f"Port {port}: certificate has expired.", "Renew it.")
+            )
+        else:
+            issues.append(
+                issue(
+                    "Low",
+                    f"Port {port}: certificate is untrusted or self-signed.",
+                    "Normal on many home devices; otherwise install a trusted one.",
+                )
+            )
+    except (OSError, ValueError):
         pass
     return issues
+
+
+def check_smb1(host):
+    """Offer only the SMBv1 dialect and see whether the server accepts it."""
+    header = (
+        b"\xffSMB\x72" + b"\x00" * 4 + b"\x18\x01\x28" + b"\x00" * 12
+        + b"\xff\xff\x2f\x4b\x00\x00\x00\x00"
+    )
+    dialect = b"\x02NT LM 0.12\x00"
+    body = header + b"\x00" + struct.pack("<H", len(dialect)) + dialect
+    try:
+        with socket.create_connection((host, 445), timeout=2) as s:
+            s.sendall(struct.pack("!I", len(body)) + body)
+            reply = s.recv(1024)
+    except OSError:
+        return False
+    return (
+        len(reply) >= 39
+        and reply[4:8] == b"\xffSMB"
+        and reply[36] > 0
+        and reply[37:39] != b"\xff\xff"
+    )
+
+
+def check_redis(host):
+    try:
+        with socket.create_connection((host, 6379), timeout=2) as s:
+            s.sendall(b"PING\r\n")
+            return s.recv(64).startswith(b"+PONG")
+    except OSError:
+        return False
+
+
+def check_web(host, port, deep):
+    issues = []
+    secure = port in TLS_PORTS
+    scheme = "https" if secure else "http"
+    try:
+        # verify=False: the certificate is checked separately by check_tls
+        with requests.get(
+            f"{scheme}://{host}:{port}/",
+            timeout=2,
+            allow_redirects=False,
+            stream=True,
+            verify=False,
+        ) as r:
+            auth = r.headers.get("WWW-Authenticate", "").lower()
+            body = next(r.iter_content(20000), b"").lower()
+            headers = r.headers
+            if not secure and auth.startswith("basic"):
+                issues.append(
+                    issue(
+                        "High",
+                        f"Port {port}: password is sent without encryption.",
+                        "Use HTTPS for the login.",
+                    )
+                )
+            elif not secure and r.status_code == 200 and b'type="password"' in body:
+                issues.append(
+                    issue(
+                        "High",
+                        f"Port {port}: login page without HTTPS.",
+                        "Use HTTPS for the login.",
+                    )
+                )
+            if not deep or r.status_code != 200:
+                return issues
+            missing = []
+            if "X-Content-Type-Options" not in headers:
+                missing.append("X-Content-Type-Options")
+            if (
+                "X-Frame-Options" not in headers
+                and "frame-ancestors" not in headers.get("Content-Security-Policy", "")
+            ):
+                missing.append("frame protection")
+            if secure and "Strict-Transport-Security" not in headers:
+                missing.append("HSTS")
+            if missing:
+                issues.append(
+                    issue(
+                        "Low",
+                        f"Port {port}: missing security headers ({', '.join(missing)}).",
+                        "Update the firmware or add the headers.",
+                    )
+                )
+            if re.search(r"\d+\.\d+", headers.get("Server", "")):
+                issues.append(
+                    issue(
+                        "Low",
+                        f"Port {port}: web server reveals its version.",
+                        "Hide the version in the server settings.",
+                    )
+                )
+    except (requests.RequestException, OSError):
+        pass
+    return issues
+
+
+def check_vulns(host, ports, deep=False):
+    """Read-only checks: no password guessing and no exploitation."""
+    issues = []
+    if 21 in ports:
+        try:
+            with ftplib.FTP() as f:
+                f.connect(host, 21, timeout=2)
+                f.login()  # anonymous login only
+                issues.append(
+                    issue(
+                        "High",
+                        "FTP allows anonymous login without a password.",
+                        "Disable anonymous access.",
+                    )
+                )
+        except ftplib.all_errors:
+            pass
+    for p in HTTP_PORTS:
+        if p in ports:
+            issues += check_web(host, p, deep)
+    for p in TLS_PORTS:
+        if p in ports:
+            issues += check_tls(host, p)
+    if 23 in ports:
+        issues.append(
+            issue("High", "Telnet is on: typed data can be intercepted.", "Disable it.")
+        )
+    if 5555 in ports:
+        issues.append(
+            issue(
+                "High",
+                "ADB port is open: it may allow control of the device.",
+                "Turn off wireless debugging.",
+            )
+        )
+    if deep and 445 in ports and check_smb1(host):
+        issues.append(issue("High", "SMBv1 is enabled.", "Disable SMBv1."))
+    if deep and 6379 in ports and check_redis(host):
+        issues.append(
+            issue("High", "Redis answers without a password.", "Set a password.")
+        )
+    return issues
+
+
+def scan_host(host, stop=None):
+    states = {}
+    for p in PORTS:
+        if stop and stop.is_set():
+            break
+        states[p] = grab_banner(host, p)
+    opened = {p: b for p, (st, b) in states.items() if st == "open"}
+    alive = any(st != "none" for st, _ in states.values())
+    stopped = stop and stop.is_set()
+    return {
+        "host": host,
+        "alive": alive,
+        "ports": opened,
+        "issues": [] if stopped else check_vulns(host, opened),
+    }
+
+
+def deep_scan(host, stop, progress):
+    """Scan many more ports of one device and run extra checks."""
+
+    def probe(port):
+        return ("none", "") if stop.is_set() else grab_banner(host, port, deep=True)
+
+    opened = {}
+    with ThreadPoolExecutor(max_workers=50) as pool:
+        jobs = {pool.submit(probe, p): p for p in DEEP_PORTS}
+        for i, job in enumerate(as_completed(jobs), 1):
+            state, banner = job.result()
+            if state == "open":
+                opened[jobs[job]] = banner
+            progress(i, len(jobs))
+    issues = [] if stop.is_set() else check_vulns(host, opened, deep=True)
+    return opened, issues
 
 
 def device_type(host, ports, names=()):
     text = " ".join(names).lower()
     for words, kind in (
-        (("googlecast", "androidtv", " tv"), "تلفزيون / Cast"),
-        (("ipp", "printer"), "طابعة"),
-        (("airplay", "companion-link"), "جهاز Apple"),
-        (("router", "gateway"), "راوتر"),
+        (("googlecast", "androidtv", " tv"), "TV / Cast"),
+        (("ipp", "printer"), "Printer"),
+        (("airplay", "companion-link"), "Apple device"),
+        (("router", "gateway"), "Router"),
     ):
         if any(w in text for w in words):
             return kind
     if 5555 in ports:
-        return "جهاز أندرويد (ADB مفتوح)"
+        return "Android device (ADB open)"
     if 62078 in ports:
         return "iPhone / iPad"
     if 9100 in ports:
-        return "طابعة"
+        return "Printer"
     if 554 in ports:
-        return "كاميرا"
+        return "Camera"
     if 445 in ports or 3389 in ports:
-        return "حاسوب"
+        return "Computer"
     if host.endswith(".1") and (53 in ports or 80 in ports):
-        return "راوتر"
-    return "جهاز غير محدد"
+        return "Router"
+    return "Unknown device"
 
 
 def dns_name(data, i):
-    """قراءة اسم من رد DNS مع دعم الضغط"""
+    """Read a name from a DNS reply, including compressed names."""
     labels, end = [], None
     for _ in range(50):
         n = data[i]
@@ -204,7 +477,7 @@ def mdns_names(data):
 
 def upnp_name(reply, ip):
     m = re.search(r"(?im)^location:\s*(http://([\d.]+)\S*)", reply)
-    if m and m[2] == ip:  # لا نفتح إلا رابط الجهاز نفسه
+    if m and m[2] == ip:  # only open the device's own link
         try:
             xml = requests.get(m[1], timeout=2, allow_redirects=False).text
             f = re.search(r"<friendlyName>([^<]{1,60})<", xml)
@@ -217,7 +490,7 @@ def upnp_name(reply, ip):
 
 
 def discover():
-    """أسماء تعلنها الأجهزة بنفسها عبر mDNS و SSDP"""
+    """Names that devices announce themselves through mDNS and SSDP."""
     found, upnp = {}, {}
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -235,17 +508,14 @@ def discover():
                 msg = struct.pack("!6H", 0, 0, 1, 0, 0, 0)
                 for part in (svc, "_tcp", "local"):
                     msg += bytes([len(part)]) + part.encode()
-                s.sendto(
-                    msg + struct.pack("!BHH", 0, 12, 0x8001),
-                    ("224.0.0.251", 5353),
-                )
+                s.sendto(msg + struct.pack("!BHH", 0, 12, 0x8001), ("224.0.0.251", 5353))
             s.sendto(
                 b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
                 b'MAN: "ssdp:discover"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n',
                 ("239.255.255.250", 1900),
             )
-            stop = time.time() + 4
-            while time.time() < stop:
+            end = time.time() + 4
+            while time.time() < end:
                 try:
                     data, (ip, port) = s.recvfrom(4096)
                     ipaddress.ip_address(ip)
@@ -267,103 +537,113 @@ def discover():
 
 
 def score(hosts):
-    cost = {"عالية": 20, "متوسطة": 7, "منخفضة": 1}
-    lost = sum(cost[PORTS[p][1]] for h in hosts for p in h["ports"] if p in PORTS)
+    lost = 0
+    for h in hosts:
+        lost += sum(PORT_COST[ALL_PORTS[p][1]] for p in h["ports"] if p in ALL_PORTS)
+        lost += sum(ISSUE_COST[i["level"]] for i in h["issues"])
     return max(0, 100 - lost)
-
-
-def check_vulns(host, ports):
-    """فحوص آمنة للقراءة فقط: لا تخمين ولا استغلال"""
-    issues = []
-    if 21 in ports:
-        try:
-            with ftplib.FTP() as f:
-                f.connect(host, 21, timeout=2)
-                f.login()  # دخول مجهول فقط
-                issues.append("FTP يسمح بالدخول المجهول دون كلمة مرور.")
-        except ftplib.all_errors:
-            pass
-    for p in (80, 8080):
-        if p not in ports:
-            continue
-        try:
-            r = requests.get(
-                f"http://{host}:{p}/",
-                timeout=2,
-                allow_redirects=False,
-                stream=True,
-            )
-            auth = r.headers.get("WWW-Authenticate", "").lower()
-            if auth.startswith("basic"):
-                issues.append(f"المنفذ {p}: كلمة المرور تُرسل دون تشفير.")
-            elif r.status_code == 200 and b'type="password"' in next(
-                r.iter_content(20000), b""
-            ).lower():
-                issues.append(f"المنفذ {p}: صفحة دخول دون HTTPS.")
-            r.close()
-        except requests.RequestException:
-            pass
-    if 443 in ports:
-        issues.extend(check_tls(host, 443))
-    if 8443 in ports:
-        issues.extend(check_tls(host, 8443))
-    if 23 in ports:
-        issues.append("Telnet مفعّل: كل ما يُكتب يمكن التنصت عليه.")
-    if 5555 in ports:
-        issues.append("منفذ ADB مفتوح: قد يسمح بالتحكم في الجهاز.")
-    return issues
-
-
-def scan_host(host):
-    states = {p: grab_banner(host, p) for p in PORTS}
-    opened = {p: b for p, (st, b) in states.items() if st == "open"}
-    alive = any(st != "none" for st, _ in states.values())
-    return {
-        "host": host,
-        "alive": alive,
-        "ports": opened,
-        "issues": check_vulns(host, opened),
-    }
 
 
 def extract_service_version(banner):
     cleaned = re.sub(r"(?i)^(server:|banner:)\s*", "", banner.strip())
     m = re.search(
-        r"([A-Za-z][A-Za-z0-9._-]{1,30})[/_ -]?v?(\d+\.\d+(?:\.\d+)?)",
-        cleaned,
+        r"([A-Za-z][A-Za-z0-9._-]{1,30})[/_ -]?v?(\d+\.\d+(?:\.\d+)?)", cleaned
     )
     if not m:
         return None
-    product = m.group(1).strip("_-")
-    version = m.group(2)
+    product, version = m.group(1).strip("_-"), m.group(2)
     if product.lower() in ("http", "tls", "ssl"):
         return None
     return product, version
 
 
-def find_cves(banner, cache):
-    """بحث في قاعدة NVD مع كاش محلي لتقليل الطلبات"""
-    parsed = extract_service_version(banner)
-    if not parsed:
-        return []
-    product, version = parsed
-    key = f"{product.lower()} {version}"
-    now = time.time()
-    cached = cache.get(key)
-    if cached and (now - cached.get("ts", 0)) < CVE_CACHE_TTL:
-        return cached.get("ids", [])
+def find_cves(banners, stop):
+    """Look up banners in the NVD database, with a local cache."""
+    cache = load_store().get("cve_cache", {})
+    results, fresh, lookups = {}, {}, 0
+    for banner in sorted(set(banners)):
+        parsed = extract_service_version(banner)
+        if not parsed:
+            continue
+        key = f"{parsed[0].lower()} {parsed[1]}"
+        cached = fresh.get(key) or cache.get(key)
+        if cached and time.time() - cached.get("ts", 0) < CVE_CACHE_TTL:
+            results[banner] = cached.get("ids", [])
+            continue
+        if lookups >= CVE_LOOKUPS_PER_SCAN or stop.is_set():
+            continue
+        lookups += 1
+        try:
+            r = requests.get(
+                "https://services.nvd.nist.gov/rest/json/cves/2.0",
+                params={"keywordSearch": key, "resultsPerPage": 3},
+                timeout=8,
+            )
+            r.raise_for_status()
+            ids = [v["cve"]["id"] for v in r.json().get("vulnerabilities", [])]
+            fresh[key] = {"ts": time.time(), "ids": ids}
+            results[banner] = ids
+        except (requests.RequestException, ValueError, KeyError):
+            results[banner] = cached.get("ids", []) if cached else []
+    if fresh:
+        update_store(lambda d: d.setdefault("cve_cache", {}).update(fresh))
+    return results
+
+
+def adb_signer():
+    if not os.path.exists(ADB_KEY):
+        keygen(ADB_KEY)
+    with open(ADB_KEY) as f:
+        priv = f.read()
+    with open(ADB_KEY + ".pub") as f:
+        pub = f.read()
+    return PythonRSASigner(pub, priv)
+
+
+def adb_info(host):
+    """Connect to a device's own wireless ADB (owner-authorized only) and
+    read basic, non-sensitive identification properties. No shell command
+    chosen by the user is ever run, and nothing is installed, pulled,
+    pushed or deleted."""
+    if not HAS_ADB:
+        raise RuntimeError("Install adb-shell on your computer: pip install adb-shell")
+    device = AdbDeviceTcp(host, 5555, default_transport_timeout_s=ADB_TIMEOUT)
+    # auth_timeout_s is how long we wait for a tap on the device's own
+    # "Allow USB debugging?" prompt; if it answers instantly with no
+    # prompt at all, auto_connect below will tell us.
+    authorized = device.connect(
+        rsa_keys=[adb_signer()], auth_timeout_s=ADB_TIMEOUT, auto_connect=True
+    )
     try:
-        r = requests.get(
-            "https://services.nvd.nist.gov/rest/json/cves/2.0",
-            params={"keywordSearch": key, "resultsPerPage": 3},
-            timeout=8,
-        )
-        r.raise_for_status()
-        ids = [v["cve"]["id"] for v in r.json().get("vulnerabilities", [])]
-        cache[key] = {"ts": now, "ids": ids}
-        return ids
-    except (requests.RequestException, ValueError, KeyError):
-        return cached.get("ids", []) if cached else []
+        props = {}
+        for key, prop in (
+            ("model", "ro.product.model"),
+            ("brand", "ro.product.brand"),
+            ("android", "ro.build.version.release"),
+            ("patch", "ro.build.version.security_patch"),
+            ("fingerprint", "ro.build.fingerprint"),
+        ):
+            try:
+                props[key] = device.shell(f"getprop {prop}").strip()
+            except Exception:
+                props[key] = ""
+        # A device that skipped the on-screen authorization prompt entirely
+        # (no RSA exchange needed) accepted an unauthorized connection.
+        props["unauthorized_ok"] = not authorized
+        return props
+    finally:
+        device.close()
+
+
+def adb_disable_wireless(host):
+    if not HAS_ADB:
+        raise RuntimeError("Install adb-shell on your computer: pip install adb-shell")
+    device = AdbDeviceTcp(host, 5555, default_transport_timeout_s=ADB_TIMEOUT)
+    device.connect(rsa_keys=[adb_signer()], auth_timeout_s=ADB_TIMEOUT, auto_connect=True)
+    try:
+        device.shell("setprop service.adb.tcp.port -1 ; stop adbd ; start adbd")
+    finally:
+        device.close()
 
 
 def my_network():
@@ -379,27 +659,48 @@ def my_network():
     return ipaddress.ip_network(f"{mine}/24", strict=False)
 
 
-def new_devices(net, hosts):
-    """يحفظ الأجهزة ويعيد التي لم تظهر من قبل"""
-    data = load_store()
-    old = set(data.get(str(net), []))
-    data[str(net)] = sorted(old | set(hosts))
-    save_store(data)
-    return set(hosts) - old if old else set()
+def record_scan(net, hosts):
+    """Save the scan. Return (new devices, changes since the previous scan)."""
+
+    def change(data):
+        key = str(net)
+        now_ports = {h["host"]: sorted(h["ports"]) for h in hosts}
+        known = set(data.get(key, []))
+        data[key] = sorted(known | set(now_ports))
+        new = set(now_ports) - known if known else set()
+        history = data.setdefault("history", {}).setdefault(key, [])
+        changes = {}
+        if history:
+            before = history[-1]["hosts"]
+            for ip, ports in now_ports.items():
+                if ip in before:
+                    opened = sorted(set(ports) - set(before[ip]))
+                    closed = sorted(set(before[ip]) - set(ports))
+                    text = []
+                    if opened:
+                        text.append("opened " + ", ".join(map(str, opened)))
+                    if closed:
+                        text.append("closed " + ", ".join(map(str, closed)))
+                    if text:
+                        changes[ip] = "; ".join(text)
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        history.append({"time": stamp, "network": key, "hosts": now_ports})
+        del history[:-HISTORY_LIMIT]
+        return new, changes
+
+    return update_store(change)
 
 
 def shodan(ip, key):
     r = requests.get(
-        f"https://api.shodan.io/shodan/host/{ip}",
-        params={"key": key},
-        timeout=10,
+        f"https://api.shodan.io/shodan/host/{ip}", params={"key": key}, timeout=10
     )
     if r.status_code == 404:
         return {}
     if r.status_code == 401:
-        raise ValueError("مفتاح Shodan غير صحيح.")
+        raise ValueError("Invalid Shodan key.")
     if r.status_code == 429:
-        raise ValueError("تم تجاوز حد طلبات Shodan.")
+        raise ValueError("Shodan request limit reached.")
     r.raise_for_status()
     return {
         i["port"]: f"{i.get('product', '')} {i.get('version', '')}".strip()
@@ -407,255 +708,491 @@ def shodan(ip, key):
     }
 
 
-def dot(color):
-    return ft.Icon(ft.Icons.CIRCLE, color=color, size=12)
+# ---------- Interface ----------
 
 
-def card(controls):
-    return ft.Card(
-        content=ft.Container(padding=16, content=ft.Column(controls, spacing=6))
+def box_shape():
+    return ft.RoundedRectangleBorder(radius=6, side=ft.BorderSide(2, BORDER))
+
+
+def panel(controls):
+    return ft.Container(
+        padding=14,
+        bgcolor=PANEL,
+        border=ft.Border.all(2, BORDER),
+        border_radius=6,
+        content=ft.Column(controls, spacing=6),
     )
 
 
-def device_card(host, ports, is_new, show_closed, cves, names):
-    rows = [
-        ft.Text(
-            f"{device_type(host, ports, names)}  •  {host}",
-            size=17,
-            weight=ft.FontWeight.BOLD,
-        )
-    ]
-    if names:
-        rows.append(ft.Text("الاسم: " + "، ".join(sorted(names)[:3]), size=13))
-    if is_new:
-        rows.append(ft.Text("⚠️ جهاز جديد على شبكتك", color=ft.Colors.AMBER))
-    for p, banner in sorted(ports.items()):
-        name, level, fix = PORTS.get(p, ("خدمة", "متوسطة", "تأكد أنها ضرورية."))
-        rows.append(
-            ft.Row([dot(ft.Colors.GREEN), ft.Text(f"{p} {name} — مفتوح")])
-        )
-        if banner:
-            rows.append(ft.Text(banner, size=12, italic=True))
-        rows.append(
-            ft.Text(f"خطورة {level}: {fix}", color=LEVELS[level], size=13)
-        )
-        if cves.get(banner):
-            rows.append(
-                ft.Text(
-                    "قد تتعلق بها (تحقق): " + ", ".join(cves[banner]),
-                    size=12,
-                    selectable=True,
-                )
-            )
-    if show_closed:
-        closed = [
-            ft.Row([dot(ft.Colors.RED), ft.Text(str(p), size=12)], tight=True, spacing=4)
-            for p in PORTS
-            if p not in ports
-        ]
-        rows += [ft.Text("منافذ غير مفتوحة:", size=12), ft.Row(closed, wrap=True)]
-    return card(rows)
+def button_style():
+    return ft.ButtonStyle(
+        bgcolor="#D6D6D6",
+        color=BLACK,
+        shape=ft.RoundedRectangleBorder(radius=4),
+    )
+
+
+def button(text, on_click, icon=None, height=None):
+    return ft.FilledButton(
+        text, icon=icon, on_click=on_click, height=height, style=button_style()
+    )
+
+
+def field(label, **extra):
+    return ft.TextField(
+        label=label,
+        border_radius=4,
+        border_color=TRACK,
+        focused_border_color=ORANGE,
+        **extra,
+    )
+
+
+def dialog(title, content, actions):
+    return ft.AlertDialog(
+        modal=True,
+        bgcolor=PANEL,
+        shape=box_shape(),
+        title=ft.Row(
+            [
+                ft.Icon(ft.Icons.ARROW_DROP_DOWN_CIRCLE, color=BORDER, size=32),
+                ft.Text(title, size=22, expand=True),
+            ]
+        ),
+        content=content,
+        actions=actions,
+    )
 
 
 def main(page: ft.Page):
-    page.title = "حارس الشبكة"
-    page.rtl = True
+    page.title = "Network Guard"
     page.scroll = ft.ScrollMode.AUTO
     page.theme_mode = ft.ThemeMode.DARK
-    page.theme = page.dark_theme = ft.Theme(color_scheme_seed=ft.Colors.CYAN)
-    page.appbar = ft.AppBar(title=ft.Text("حارس الشبكة"), center_title=True)
+    page.theme = page.dark_theme = ft.Theme(color_scheme_seed=ORANGE)
+    page.bgcolor = BLACK
+    page.appbar = ft.AppBar(
+        title=ft.Text("Network Guard", size=18, color=MUTED, weight=ft.FontWeight.BOLD),
+        bgcolor=TITLE_BAR,
+        toolbar_height=44,
+    )
 
-    ip_field = ft.TextField(
-        label="عنوان IP (اتركه فارغاً لفحص شبكتك)", border_radius=16
+    ip_field = field("IP address (leave empty to scan your network)")
+    key_field = field(
+        "Shodan key (public addresses only)", password=True, can_reveal_password=True
     )
-    key_field = ft.TextField(
-        label="مفتاح Shodan (للعناوين العامة)",
-        password=True,
-        can_reveal_password=True,
-        border_radius=16,
-    )
-    bar = ft.ProgressBar(value=0, visible=False)
     status = ft.Text("")
-    out = ft.Column()
+    out = ft.Column(spacing=10)
 
-    report = []
-    token_field = ft.TextField(
-        label="Token البوت (اختياري)", password=True, border_radius=16
+    stop = threading.Event()
+    state = {"hosts": [], "names": {}, "fresh": set(), "changes": {},
+             "cves": {}, "quick": True, "summary": ""}
+
+    # Loading dialog
+    message = ft.Text("", size=17)
+    progress_bar = ft.ProgressBar(
+        value=0, color=ORANGE, bgcolor=TRACK, bar_height=20, border_radius=4
     )
-    chat_field = ft.TextField(label="Chat ID", border_radius=16)
+    percent = ft.Text("", weight=ft.FontWeight.BOLD, color=MUTED)
+    counter = ft.Text("", color=MUTED)
 
-    def send_report():
-        try:
-            r = requests.post(
-                f"https://api.telegram.org/bot{token_field.value.strip()}/sendMessage",
-                data={
-                    "chat_id": chat_field.value.strip(),
-                    "text": "\n".join(report)[:4000],
-                },
-                timeout=10,
-            )
-            status.value = (
-                "تم الإرسال" if r.ok else "رفض تليغرام: تحقق من البيانات"
-            )
-        except requests.RequestException:
-            status.value = "تعذر الإرسال"
+    def stop_click(e):
+        stop.set()
+        message.value = "Stopping, please wait..."
+        stop_button.disabled = True
         page.update()
 
-    def send_click(e):
-        if not (report and token_field.value and chat_field.value):
-            status.value = "افحص أولاً، ثم أدخل Token و Chat ID."
-            page.update()
-        else:
-            page.run_thread(send_report)
+    stop_button = button("Stop", stop_click)
+    loading = dialog(
+        "Loading...",
+        ft.Column(
+            [
+                ft.Divider(color=TRACK),
+                message,
+                progress_bar,
+                ft.Row([percent, counter], spacing=12),
+            ],
+            tight=True,
+            width=320,
+        ),
+        [stop_button],
+    )
 
-    def show(hosts, fresh, show_closed, names=None):
-        names = names or {}
-        store = load_store()
-        cve_cache = store.setdefault("cve_cache", {})
-        cves = {}
-        unique_banners = [
-            b for h in hosts for b in h["ports"].values() if b and b not in cves
-        ]
-        # نفحص حتى 10 خدمات فريدة (النتائج المخبأة لا تستهلك حد NVD)
-        fetched = 0
-        for banner in unique_banners:
-            parsed = extract_service_version(banner)
-            cache_key = f"{parsed[0].lower()} {parsed[1]}" if parsed else None
-            is_cached = bool(
-                cache_key
-                and cache_key in cve_cache
-                and (time.time() - cve_cache[cache_key].get("ts", 0)) < CVE_CACHE_TTL
-            )
-            if not is_cached and fetched >= 10:
-                cves[banner] = []
-                continue
-            if not is_cached:
-                status.value = "البحث عن ثغرات معروفة..."
+    def set_message(text, busy=False):
+        if not stop.is_set():
+            message.value = text
+        if busy:  # unknown duration
+            progress_bar.value, percent.value, counter.value = None, "", ""
+        page.update()
+
+    def set_progress(done, total):
+        step = max(1, total // 50)
+        if done % step and done != total:
+            return
+        progress_bar.value = done / total
+        percent.value = f"{done * 100 // total}%"
+        counter.value = f"{done}/{total}"
+        page.update()
+
+    def run_job(text, job, *args):
+        """Show the loading dialog and run a job in the background."""
+        stop.clear()
+        stop_button.disabled = False
+        message.value = text
+        progress_bar.value, percent.value, counter.value = None, "", ""
+        start_button.disabled = True
+        page.show_dialog(loading)
+
+        def wrapper():
+            error = None
+            try:
+                job(*args)
+            except ValueError as err:
+                error = str(err) or "Invalid address or reply."
+            except requests.RequestException:
+                error = "Could not connect to the server."
+            except RuntimeError as err:
+                error = str(err)
+            except Exception as err:  # never leave the dialog stuck
+                error = f"Unexpected error: {type(err).__name__}"
+            finally:
+                if error:
+                    status.value = error
+                start_button.disabled = False
+                page.pop_dialog()
                 page.update()
-                fetched += 1
-            cves[banner] = find_cves(banner, cve_cache)
-        if fetched:
-            save_store(store)
 
-        out.controls = [
-            device_card(
-                h["host"],
-                h["ports"],
-                h["host"] in fresh,
-                show_closed,
-                cves,
-                names.get(h["host"], ()),
+        page.run_thread(wrapper)
+
+    # Results
+    def device_info(ip):
+        return load_store().get("devices", {}).get(ip, {})
+
+    def label(h):
+        info = device_info(h["host"])
+        kind = device_type(h["host"], h["ports"], state["names"].get(h["host"], ()))
+        return info.get("name") or kind
+
+    def rename(ip):
+        info = device_info(ip)
+        name = field("Device name", value=info.get("name", ""))
+        trusted = ft.Checkbox(label="Trusted device", value=info.get("trusted", False))
+
+        def save(e):
+            entry = {"name": (name.value or "").strip()[:40], "trusted": bool(trusted.value)}
+            update_store(lambda d: d.setdefault("devices", {}).update({ip: entry}))
+            page.pop_dialog()
+            render()
+
+        page.show_dialog(
+            dialog(
+                ip,
+                ft.Column([name, trusted], tight=True, width=320),
+                [button("Cancel", lambda e: page.pop_dialog()), button("Save", save)],
             )
-            for h in hosts
-        ]
-        for h, box in zip(hosts, out.controls):
-            issues = list(h.get("issues", []))
-            if "router UPnP" in names.get(h["host"], ()):
-                issues.append("UPnP مفعّل في الراوتر: يُنصح بتعطيله.")
-            h["issues"] = issues
-            box.content.content.controls[1:1] = [
-                ft.Text("🛑 " + i, color=ft.Colors.RED) for i in issues
-            ]
-        total = max(
-            0, score(hosts) - 10 * sum(len(h["issues"]) for h in hosts)
         )
-        report[:] = [f"حارس الشبكة - التقييم {total}/100"]
-        for h in hosts:
-            ports = ", ".join(map(str, sorted(h["ports"]))) or "لا شيء"
-            kind = device_type(h["host"], h["ports"], names.get(h["host"], ()))
-            report.append(f"{h['host']} | {kind} | المنافذ: {ports}")
-            report.extend("  ! " + i for i in h["issues"])
-        out.controls.insert(
-            0,
-            card(
-                [
-                    ft.Text(
-                        f"تقييم تقريبي: {total}/100",
-                        size=22,
-                        color=ft.Colors.GREEN if total >= 80 else ft.Colors.ORANGE,
-                    )
-                ]
-            ),
-        )
-        status.value = f"انتهى الفحص: {len(hosts)} جهاز"
 
-    def work(text, key):
-        try:
-            if not text:
-                net = my_network()
-                if not net:
-                    status.value = "اتصل بشبكة Wi-Fi المنزلية وأوقف VPN."
-                    return
-                hosts = []
-                with ThreadPoolExecutor(max_workers=65) as pool:
-                    names_job = pool.submit(discover)
-                    jobs = [pool.submit(scan_host, str(h)) for h in net.hosts()]
-                    total_jobs = len(jobs)
-                    for i, job in enumerate(as_completed(jobs), 1):
-                        r = job.result()
-                        if r["alive"]:
-                            hosts.append(r)
-                        if i % 10 == 0:
-                            bar.value = i / total_jobs
-                            page.update()
-                names = names_job.result()
-                seen = {h["host"] for h in hosts}
-                for ip in names:
-                    try:
-                        addr = ipaddress.ip_address(ip)
-                    except ValueError:
-                        continue
-                    if ip not in seen and addr in net:
-                        hosts.append({"host": ip, "alive": True, "ports": {}})
-                hosts.sort(key=lambda h: ipaddress.ip_address(h["host"]))
-                show(
-                    hosts,
-                    new_devices(net, [h["host"] for h in hosts]),
-                    True,
-                    names,
+    def show_adb_info(host, props):
+        rows = [
+            ft.Text(f"Model: {props['brand']} {props['model']}".strip()),
+            ft.Text(f"Android: {props['android']}"),
+            ft.Text(f"Security patch: {props['patch'] or 'unknown'}"),
+        ]
+        if props["unauthorized_ok"]:
+            rows.append(
+                ft.Text(
+                    "⚠️ Danger: this device accepted the connection without "
+                    "asking for authorization on its own screen. Anyone on "
+                    "the network can do the same.",
+                    color=ft.Colors.RED,
                 )
-                return
-            ip = ipaddress.ip_address(text)
-            if (
-                ip.is_loopback
-                or ip.is_link_local
-                or ip.is_multicast
-                or ip.is_unspecified
-            ):
-                status.value = "هذا العنوان غير مدعوم."
-            elif ip.is_private:
-                r = scan_host(str(ip))
-                show([r] if r["alive"] else [], set(), True)
-            elif ip.is_global and key:
-                data = shodan(ip, key)
-                show([{"host": str(ip), "ports": data}], set(), False)
-                status.value = "بيانات مسجلة من Shodan، وليست فحصاً لحظياً"
-            else:
-                status.value = "العنوان العام يحتاج مفتاح Shodan."
-        except ValueError as err:
-            status.value = str(err) or "عنوان أو رد غير صحيح."
-        except requests.RequestException:
-            status.value = "تعذر الاتصال بـ Shodan."
-        finally:
-            start_button.disabled = False
-            bar.visible = False
-            page.update()
+            )
+
+        def disable(e):
+            page.pop_dialog()
+            run_job(
+                f"Turning off wireless ADB on {host}...", adb_disable_job, host
+            )
+
+        page.show_dialog(
+            dialog(
+                "ADB device info",
+                ft.Column(rows, tight=True, width=320),
+                [
+                    button("Close", lambda e: page.pop_dialog()),
+                    button("Disable Wireless ADB", disable, icon=ft.Icons.BLOCK),
+                ],
+            )
+        )
+
+    def adb_connect_job(host):
+        props = adb_info(host)
+        status.value = f"Connected to {host} over ADB."
+        show_adb_info(host, props)
+
+    def adb_disable_job(host):
+        adb_disable_wireless(host)
+        status.value = f"Wireless ADB turned off on {host}."
+
+    def device_card(h):
+        host, ports = h["host"], h["ports"]
+        info = device_info(host)
+        names = state["names"].get(host, ())
+        rows = [ft.Text(f"{label(h)}  •  {host}", size=17, weight=ft.FontWeight.BOLD)]
+        if names:
+            rows.append(ft.Text("Announced: " + ", ".join(sorted(names)[:3]), size=13))
+        if info.get("trusted"):
+            rows.append(ft.Text("✔ Trusted", color=ft.Colors.GREEN))
+        elif host in state["fresh"]:
+            rows.append(ft.Text("⚠️ New device on your network", color=ft.Colors.AMBER))
+        if host in state["changes"]:
+            rows.append(
+                ft.Text("Since last scan: " + state["changes"][host], color=ORANGE)
+            )
+        if h.get("deep"):
+            rows.append(ft.Text("Deep scan done", color=ORANGE, size=13))
+        for i in h["issues"]:
+            rows.append(
+                ft.Text(f"🛑 {i['level']}: {i['text']}", color=LEVELS[i["level"]])
+            )
+            rows.append(ft.Text("Fix: " + i["fix"], size=12, color=MUTED))
+        for p, banner in sorted(ports.items()):
+            name, level, fix = ALL_PORTS.get(
+                p, ("Service", "Medium", "Make sure you need it.")
+            )
+            rows.append(ft.Text(f"● {p} {name}: open", color=ft.Colors.GREEN))
+            if banner:
+                rows.append(ft.Text(banner, size=12, italic=True))
+            rows.append(ft.Text(f"{level} risk: {fix}", color=LEVELS[level], size=13))
+            if state["cves"].get(banner):
+                rows.append(
+                    ft.Text(
+                        "Possibly related (verify): " + ", ".join(state["cves"][banner]),
+                        size=12,
+                        selectable=True,
+                    )
+                )
+        if state["quick"]:
+            closed = [str(p) for p in PORTS if p not in ports]
+            rows.append(
+                ft.Text("Not open: " + ", ".join(closed), size=11, color=MUTED)
+            )
+        actions = [button("Rename", lambda e: rename(host))]
+        if ipaddress.ip_address(host).is_private:
+            actions.insert(
+                0,
+                button(
+                    "Deep Scan",
+                    lambda e: run_job(
+                        f"Deep scanning {host}, please wait...", deep_job, host
+                    ),
+                    icon=ft.Icons.MANAGE_SEARCH,
+                ),
+            )
+        if 5555 in ports:
+            actions.append(
+                button(
+                    "ADB Connect",
+                    lambda e: run_job(
+                        f"Connecting to {host} over ADB...\n"
+                        "Accept the prompt on the device's own screen.",
+                        adb_connect_job,
+                        host,
+                    ),
+                    icon=ft.Icons.ANDROID,
+                )
+            )
+        rows.append(ft.Row(actions, wrap=True))
+        return panel(rows)
+
+    def render():
+        hosts = state["hosts"]
+        cards = []
+        if hosts:
+            total = score(hosts)
+            color = ft.Colors.GREEN if total >= 80 else ft.Colors.ORANGE
+            cards.append(
+                panel([ft.Text(f"Approximate score: {total}/100", size=22, color=color)])
+            )
+        cards += [device_card(h) for h in hosts]
+        out.controls = cards
+        status.value = state["summary"]
+        page.update()
+
+    def show(hosts, quick, names=None, fresh=None, changes=None, summary=""):
+        names = names or {}
+        for h in hosts:
+            h.setdefault("issues", [])
+            if "router UPnP" in names.get(h["host"], ()):
+                h["issues"].append(
+                    issue("Medium", "UPnP is enabled on the router.", "Disable UPnP.")
+                )
+        set_message("Looking up known vulnerabilities...", busy=True)
+        state.update(
+            hosts=hosts,
+            quick=quick,
+            names=names,
+            fresh=fresh or set(),
+            changes=changes or {},
+            cves=find_cves([b for h in hosts for b in h["ports"].values() if b], stop),
+            summary=summary or f"Scan finished: {len(hosts)} device(s)",
+        )
+        render()
+
+    # Jobs
+    def network_job():
+        net = my_network()
+        if not net:
+            state.update(hosts=[], summary="Connect to your home Wi-Fi and turn off VPN.")
+            render()
+            return
+        hosts = []
+        with ThreadPoolExecutor(max_workers=65) as pool:
+            names_job = pool.submit(discover)
+            jobs = [pool.submit(scan_host, str(h), stop) for h in net.hosts()]
+            for i, job in enumerate(as_completed(jobs), 1):
+                result = job.result()
+                if result["alive"]:
+                    hosts.append(result)
+                set_progress(i, len(jobs))
+        names = names_job.result()
+        seen = {h["host"] for h in hosts}
+        for ip in names:
+            if ip not in seen and ipaddress.ip_address(ip) in net:
+                hosts.append({"host": ip, "alive": True, "ports": {}, "issues": []})
+        hosts.sort(key=lambda h: ipaddress.ip_address(h["host"]))
+        if stop.is_set():  # partial results are not saved to history
+            show(hosts, True, names, summary="Scan stopped: partial results.")
+        else:
+            fresh, changes = record_scan(net, hosts)
+            show(hosts, True, names, fresh, changes)
+
+    def single_job(ip):
+        result = scan_host(ip, stop)
+        summary = "Scan stopped: partial results." if stop.is_set() else ""
+        show([result] if result["alive"] else [], True, summary=summary)
+
+    def shodan_job(ip, key):
+        data = shodan(ip, key)
+        show(
+            [{"host": ip, "ports": data}],
+            False,
+            summary="Stored Shodan data, not a live scan.",
+        )
+
+    def deep_job(host):
+        opened, issues = deep_scan(host, stop, set_progress)
+        if stop.is_set():
+            status.value = "Deep scan stopped. Previous results were kept."
+            return
+        set_message("Looking up known vulnerabilities...", busy=True)
+        for h in state["hosts"]:
+            if h["host"] == host:
+                h.update(ports=opened, issues=issues, deep=True)
+                if "router UPnP" in state["names"].get(host, ()):
+                    h["issues"].append(
+                        issue("Medium", "UPnP is enabled on the router.", "Disable UPnP.")
+                    )
+        state["cves"].update(find_cves([b for b in opened.values() if b], stop))
+        state["summary"] = f"Deep scan finished: {len(opened)} open port(s) on {host}"
+        render()
 
     def start(e):
-        report.clear()
-        start_button.disabled = True
-        bar.visible, bar.value = True, None
-        status.value, out.controls = "جارٍ الفحص...", []
+        text = (ip_field.value or "").strip()
+        key = (key_field.value or "").strip()
+        job, args, error = network_job, (), ""
+        if text:
+            try:
+                ip = ipaddress.ip_address(text)
+            except ValueError:
+                error = "Invalid IP address."
+            else:
+                if ip.version != 4 or ip.is_loopback or ip.is_link_local \
+                        or ip.is_multicast or ip.is_unspecified:
+                    error = "This address is not supported."
+                elif ip.is_private:
+                    job, args = single_job, (str(ip),)
+                elif ip.is_global and key:
+                    job, args = shodan_job, (str(ip), key)
+                else:
+                    error = "A public address needs a Shodan key."
+        if error:
+            status.value = error
+            page.update()
+            return
+        state.update(hosts=[], summary="")
+        status.value, out.controls = "", []
+        run_job("Scanning the network, please wait...", job, *args)
+
+    # Report and history
+    def report_text():
+        lines = [
+            f"Network Guard report - {datetime.datetime.now():%Y-%m-%d %H:%M}",
+            f"Score: {score(state['hosts'])}/100",
+            state["summary"],
+        ]
+        for h in state["hosts"]:
+            ports = ", ".join(map(str, sorted(h["ports"]))) or "none"
+            lines.append(f"\n{h['host']} | {label(h)} | open ports: {ports}")
+            for i in h["issues"]:
+                lines.append(f"  ! {i['level']}: {i['text']} Fix: {i['fix']}")
+            for banner in h["ports"].values():
+                if state["cves"].get(banner):
+                    ids = ", ".join(state["cves"][banner])
+                    lines.append(f"  ? {banner}: possibly related {ids}")
+        return "\n".join(lines)
+
+    async def export_report(e):
+        if not state["hosts"]:
+            status.value = "Run a scan first."
+            page.update()
+            return
+        content = report_text().encode("utf-8")
+        try:
+            path = await ft.FilePicker().save_file(
+                file_name=f"network_report_{datetime.date.today()}.txt",
+                src_bytes=content,
+            )
+            if path and not page.web and page.platform.is_desktop():
+                with open(path, "wb") as f:
+                    f.write(content)
+            status.value = "Report saved." if path or page.web else "Export cancelled."
+        except Exception as err:
+            status.value = f"Could not save the report: {type(err).__name__}"
         page.update()
-        page.run_thread(
-            work,
-            (ip_field.value or "").strip(),
-            (key_field.value or "").strip(),
+
+    def show_history(e):
+        history = load_store().get("history", {})
+        scans = sorted(
+            (s for items in history.values() for s in items),
+            key=lambda s: s["time"],
+            reverse=True,
+        )[:HISTORY_LIMIT]
+        rows = []
+        for s in scans:
+            rows.append(
+                ft.Text(
+                    f"{s['time']}  •  {s['network']}  •  {len(s['hosts'])} device(s)",
+                    weight=ft.FontWeight.BOLD,
+                )
+            )
+            for ip, ports in s["hosts"].items():
+                if ports:
+                    rows.append(ft.Text(f"{ip}: {', '.join(map(str, ports))}", size=12))
+        page.show_dialog(
+            dialog(
+                "History",
+                ft.Column(
+                    rows or [ft.Text("No saved scans yet.")],
+                    scroll=ft.ScrollMode.AUTO,
+                    width=320,
+                    height=360,
+                ),
+                [button("Close", lambda e: page.pop_dialog())],
+            )
         )
 
-    start_button = ft.FilledButton(
-        "START", icon=ft.Icons.RADAR, on_click=start, height=56
-    )
+    start_button = button("START", start, icon=ft.Icons.RADAR, height=52)
     page.add(
         ft.SafeArea(
             content=ft.Column(
@@ -663,16 +1200,20 @@ def main(page: ft.Page):
                     ip_field,
                     key_field,
                     start_button,
-                    bar,
+                    ft.Row(
+                        [
+                            button("Export Report", export_report, icon=ft.Icons.SAVE),
+                            button("History", show_history, icon=ft.Icons.HISTORY),
+                        ],
+                        wrap=True,
+                    ),
+                    ft.Text(
+                        "Scan only devices you own or have permission to test.",
+                        size=12,
+                        color=MUTED,
+                    ),
                     status,
                     out,
-                    token_field,
-                    chat_field,
-                    ft.OutlinedButton(
-                        "إرسال التقرير إلى تليغرام",
-                        icon=ft.Icons.SEND,
-                        on_click=send_click,
-                    ),
                 ],
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                 spacing=12,
@@ -681,4 +1222,9 @@ def main(page: ft.Page):
     )
 
 
-ft.run(main)
+if __name__ == "__main__":
+    # WEB_BROWSER opens the app in the phone's own browser, which is what
+    # works on Termux (there is no desktop window there). On a normal
+    # computer this still runs fine; set view=None if you prefer a desktop
+    # window instead.
+    ft.run(main, view=ft.AppView.WEB_BROWSER, port=8550)

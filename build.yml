@@ -7,22 +7,25 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install Linux dependencies & accept Android licenses
+      - name: Accept Android licenses & install Linux libs
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev mesa-utils
-          yes | /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
-      - uses: flet-dev/flet-build-action@v1
+      - name: Build APK
+        id: build
+        uses: flet-dev/flet-build-action@v1
         with:
           target: apk
+          runner-python-version: "3.12"
+          bundled-python-version: "3.12"
+          build-number: ${{ github.run_number }}
 
-      - uses: actions/upload-artifact@v7
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
         with:
           name: apk
-          path: build/apk
+          path: ${{ steps.build.outputs.archive-path }}
+          archive: false
+          if-no-files-found: error

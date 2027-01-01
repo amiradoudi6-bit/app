@@ -2,7 +2,7 @@
 name = "port-analyzer"
 version = "1.0.0"
 requires-python = ">=3.10"
-dependencies = ["flet==0.86.5", "requests"]
+dependencies = ["flet==0.86.5", "requests", "adb-shell"]
 
 [dependency-groups]
 dev = ["flet-cli==0.86.5"]

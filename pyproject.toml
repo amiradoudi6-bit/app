@@ -1,13 +1,31 @@
-[project]
-name = "port-analyzer"
-version = "1.0.0"
-requires-python = ">=3.10"
-dependencies = ["flet==0.86.5", "requests"]
+name: Build APK
+on: workflow_dispatch
 
-[dependency-groups]
-dev = ["flet-cli==0.86.5"]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
 
-[tool.flet.app]
-path = "src"
-[tool.flet.flutter.pubspec.dependency_overrides]
-jni = "^1.1.0"
+      - name: Accept Android licenses & install Linux libs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev mesa-utils
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+
+      - name: Build APK
+        id: build
+        uses: flet-dev/flet-build-action@v1
+        with:
+          target: apk
+          runner-python-version: "3.12"
+          bundled-python-version: "3.12"
+          build-number: ${{ github.run_number }}
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: apk
+          path: ${{ steps.build.outputs.archive-path }}
+          archive: false
+          if-no-files-found: error
